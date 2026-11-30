@@ -33,7 +33,18 @@ debian/*.log
 
 
 build/
+build-*/
+obj-*/
 .vscode/
+
+# debian 本地打包残留（dpkg-buildpackage -b 不自动清理）
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/tmp/
+debian/libdeepin-pdfium/
+debian/libdeepin-pdfium-dev/
 
 # AI configuration
 .promptx/

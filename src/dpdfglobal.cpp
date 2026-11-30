@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2023 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -6,61 +6,34 @@
 #include <QString>
 #include <QDebug>
 #include "dpdfglobal.h"
-#include "public/fpdfview.h"
+#include "dpdflog.h"
 
 #include <chardet.h>
 
-static bool initialized = false;
+Q_LOGGING_CATEGORY(dpfLog, "org.deepin.reader.pdfium")
 
-const static DPdfGlobal instance = DPdfGlobal();
-
-void DPdfGlobal::init()
-{
-    qDebug() << "Initializing PDF library";
-    if (!initialized) {
-        FPDF_InitLibrary();
-        initialized = true;
-        qDebug() << "PDF library initialized successfully";
-    } else {
-        qDebug() << "PDF library already initialized";
-    }
-}
-
-void DPdfGlobal::destory()
-{
-    // qDebug() << "Destroying PDF library";
-    if (initialized) {
-        FPDF_DestroyLibrary();
-        initialized = false;
-        // qDebug() << "PDF library destroyed successfully";
-    } else {
-        // qDebug() << "PDF library was not initialized";
-    }
-}
-
+// 自研引擎为无全局状态的纯 C++ 库，无需 pdfium 式的 InitLibrary/DestroyLibrary；
+// DPdfGlobal 保留以维持对外 ABI 兼容。
 DPdfGlobal::DPdfGlobal()
 {
-    // qDebug() << "Creating DPdfGlobal instance";
-    init();
 }
 
 DPdfGlobal::~DPdfGlobal()
 {
-    // don’t print logs when application destruction which cause coredump
-    // qDebug() << "Destroying DPdfGlobal instance";
-    destory();
 }
 
 QString DPdfGlobal::textCodeType(const char *text)
 {
-    qDebug() << "Detecting text encoding";
+    if (!text || !*text)
+        return QString();
+
     DetectObj *obj = detect_obj_init();
+    if (!obj)
+        return QString();
     detect(text, &obj);
-    const QString &encodeind = QString(obj->encoding).toLower();
-    qDebug() << "Detected encoding:" << encodeind;
-    
+    const QString &encoding = QString(obj->encoding).toLower();
     detect_obj_free(&obj);
-    return encodeind;
+    return encoding;
 }
 
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
@@ -74,11 +47,11 @@ DPdfMutexLocker::DPdfMutexLocker(const QString &tmpLog): QMutexLocker<QRecursive
 #endif
 {
     m_log = tmpLog;
-    qInfo() << m_log + " begin ";
+    qCInfo(dpfLog) << m_log + " begin ";
     m_timer.start();
 }
 
 DPdfMutexLocker::~DPdfMutexLocker()
 {
-    qInfo() << m_log + " end time = " << m_timer.elapsed();
+    qCInfo(dpfLog) << m_log + " end time = " << m_timer.elapsed();
 }
