@@ -23,11 +23,6 @@ Files: *CMakeLists.txt *pc.in *.cmake.in *.cmake
 Copyright: None
 License: CC0-1.0
 
-# third party
-Files: src/3rdparty/*
-Copyright: 2014 PDFium Authors,2014 Foxit Software
-License: LicenseRef-PDFiumLicense
-
 # README
 Files: README.md README.zh_CN.md 
 Copyright: None
