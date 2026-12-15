@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2023 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
@@ -81,7 +81,8 @@ public:
     /**
      * @brief 创建新的page返回
      * @param i
-     * @return
+     * @return 所有权归文档：返回的 DPdfPage 由文档缓存并在析构时释放，
+     *         调用方不得 delete（重复释放将导致 double-free）。
      */
     DPdfPage *page(int i, qreal xRes, qreal yRes);
 
@@ -112,6 +113,13 @@ public:
     QString label(int index) const;
 
     /**
+     * @brief 获取 PDF 文档的永久标识符（Trailer /ID 的第一个值）
+     * 此 ID 在文档创建时生成，改名/移动不变，可用于唯一标识同一文档
+     * @return 永久 ID 的十六进制字符串，获取失败返回空串
+     */
+    QString fileIdentifier() const;
+
+    /**
      * @brief 保存到当前文件
      * @return
      */
@@ -140,18 +148,6 @@ private:
      * @return
      */
     bool isLinearized(const QString &fileName);
-
-    /**
-     * @brief Save local file
-     * @return
-     */
-    bool saveLocalFile();
-
-    /**
-     * @brief Save remote file
-     * @return
-     */
-    bool saveRemoteFile();
 
 private:
     Q_DISABLE_COPY(DPdfDoc)

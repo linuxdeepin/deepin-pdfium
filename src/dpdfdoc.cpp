@@ -1,553 +1,532 @@
-// SPDX-FileCopyrightText: 2023 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2023 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "dpdfdoc.h"
+#include "dpdflog.h"
 #include "dpdfpage.h"
 
-#include "public/fpdfview.h"
-#include "public/fpdf_doc.h"
-#include "public/fpdf_save.h"
-#include "public/fpdf_dataavail.h"
-#include "public/fpdf_formfill.h"
+#include "dpdf_p.h"
 
-#include "core/fpdfdoc/cpdf_bookmark.h"
-#include "core/fpdfdoc/cpdf_bookmarktree.h"
-#include "core/fpdfapi/parser/cpdf_document.h"
-#include "core/fpdfapi/parser/cpdf_dictionary.h"
-#include "core/fpdfdoc/cpdf_pagelabel.h"
+#include "engine/base/textstr.h"
+#include "engine/writer/pdfwriter.h"
 
 #include <QFile>
+
+#include <cstdint>
 #include <QTemporaryDir>
 #include <QUuid>
-#include <unistd.h>
-#include <QStorageInfo>
-#include <QStandardPaths>
-#include <QDir>
-#include <QDebug>
 
-/**
- * @brief The PDFIumLoader class for FPDF_FILEACCESS
- */
-class PDFIumLoader
-{
-public:
-    PDFIumLoader() {}
-    PDFIumLoader(const char *pBuf, size_t len);
-    const char *m_pBuf;
-    size_t m_Len;
-};
+Q_DECLARE_LOGGING_CATEGORY(dpfLog)
 
-/**
- * @brief GetBlock for FPDF_FILEACCESS
- * @param param 为PDFIumLoader类型
- */
-static int GetBlock(void *param, unsigned long pos, unsigned char *pBuf, unsigned long size)
-{
-    PDFIumLoader *pLoader = static_cast<PDFIumLoader *>(param);
-    if (pos + size < pos || pos + size > pLoader->m_Len) return 0;
-    memcpy(pBuf, pLoader->m_pBuf + pos, size);
-    return 1;
-}
+using dpeng::OpenStatus;
+using dpeng::PdfArray;
+using dpeng::PdfDict;
+using dpeng::PdfVar;
+using dpeng::dictGet;
+using dpeng::dictInteger;
+using dpeng::dictNameText;
+using dpeng::dictStrBytes;
+using dpeng::makeNull;
+using dpeng::varAsArray;
+using dpeng::varAsDict;
+using dpeng::varAsName;
+using dpeng::varAsStr;
+using dpeng::varInteger;
+using dpeng::varIsNull;
+using dpeng::varNumber;
 
-/**
- * @brief IsDataAvail for FX_FILEAVAIL
- */
-static FPDF_BOOL IsDataAvail(FX_FILEAVAIL * /*pThis*/, size_t /*offset*/, size_t /*size*/)
-{
-    return true;
-}
+namespace {
 
-/**
- * @brief Check if the file is an Remote file
- * @param filePath file path
- * @return returns true if it's an Remote file, false otherwise
- */
-static bool isRemoteFile(const QString &filePath)
+DPdfDoc::Status mapStatus(OpenStatus st)
 {
-    // Currently only SMB files are supported for remote file handling
-    QFileInfo fileInfo(filePath);
-    QStorageInfo storage = QStorageInfo(fileInfo.absolutePath());
-    
-    QString fsType = storage.fileSystemType().toLower();
-    
-    bool isRemote = (fsType == "cifs" || fsType == "smb" || fsType == "smbfs");
-    qDebug() << filePath << "isRemote:" << isRemote;
-    return isRemote;
-}
-
-DPdfDoc::Status parseError(int error)
-{
-    DPdfDoc::Status err_code = DPdfDoc::SUCCESS;
-    // Translate FPDFAPI error code to FPDFVIEW error code
-    switch (error) {
-    case FPDF_ERR_SUCCESS:
-        err_code = DPdfDoc::SUCCESS;
-        break;
-    case FPDF_ERR_FILE:
-        err_code = DPdfDoc::FILE_ERROR;
-        break;
-    case FPDF_ERR_FORMAT:
-        err_code = DPdfDoc::FORMAT_ERROR;
-        break;
-    case FPDF_ERR_PASSWORD:
-        err_code = DPdfDoc::PASSWORD_ERROR;
-        break;
-    case FPDF_ERR_SECURITY:
-        err_code = DPdfDoc::HANDLER_ERROR;
-        break;
+    switch (st) {
+    case OpenStatus::Ok:
+        return DPdfDoc::SUCCESS;
+    case OpenStatus::FileNotFound:
+        return DPdfDoc::FILE_NOT_FOUND_ERROR;
+    case OpenStatus::FileError:
+        return DPdfDoc::FILE_ERROR;
+    case OpenStatus::FormatError:
+        return DPdfDoc::FORMAT_ERROR;
+    case OpenStatus::NeedPassword:
+    case OpenStatus::WrongPassword:
+        return DPdfDoc::PASSWORD_ERROR;
+    case OpenStatus::SecurityError:
+        return DPdfDoc::HANDLER_ERROR;
+    default:
+        return DPdfDoc::FORMAT_ERROR;
     }
-    qDebug() << "Parsed error code:" << error << "to status:" << err_code;
-    return err_code;
 }
 
-class DPdfDocPrivate
+// PDF 字节串转 QString：BOM UTF-16BE 优先，可选 UTF-8 嗅探，回退 Latin-1
+QString decodePdfString(const std::string &bytes, bool sniffUtf8)
 {
-    friend class DPdfDoc;
-public:
-    DPdfDocPrivate();
-    ~DPdfDocPrivate();
+    if (bytes.empty())
+        return QString();
+    if (sniffUtf8) {
+        // 旧实现对 Title 的处理：原始字节既非 UTF-16（无 BOM）又嗅探为 UTF-8 时按 UTF-8 读
+        // （部分制作工具直接写 UTF-8）；其余情况走标准解码
+        const unsigned char *u = reinterpret_cast<const unsigned char *>(bytes.data());
+        const bool hasBom = bytes.size() >= 2 && ((u[0] == 0xFE && u[1] == 0xFF) || (u[0] == 0xFF && u[1] == 0xFE));
+        if (!hasBom && DPdfGlobal::textCodeType(bytes.c_str()) == QLatin1String("utf-8"))
+            return QString::fromUtf8(bytes.data(), static_cast<int>(bytes.size()));
+    }
+    return QString::fromStdString(dpeng::textStringToUtf8(bytes));
+}
 
-public:
-    DPdfDoc::Status loadFile(const QString &filePath, const QString &password);
+// 取字典成员的文本串（成员允许是间接引用）；不是字符串返回 nullptr 指向的空结果
+QString dictText(DPdfDocHandler *h, const PdfDict *d, const char *key, bool sniffUtf8 = false)
+{
+    const PdfVar *v = dpeng::dictGet(d, key);
+    if (!v)
+        return QString();
+    PdfVar r = h->ctx->resolve(*v);
+    if (const dpeng::ByteStr *bs = dpeng::varAsStr(r))
+        return decodePdfString(bs->bytes, sniffUtf8);
+    return QString();
+}
 
-private:
-    DPdfDocHandler *m_docHandler;
+// 取书签目标：/Dest 或 /A(GoTo)/D；支持数组与名称（Root/Dests 查找）
+PdfVar bookmarkDest(DPdfDocHandler *h, const PdfDict *item)
+{
+    PdfVar destVal;
+    const PdfVar *direct = dpeng::dictGet(item, "Dest");
+    if (direct)
+        destVal = h->ctx->resolve(*direct);
+    if (varIsNull(destVal)) {
+        const PdfVar *action = dpeng::dictGet(item, "A");
+        if (action) {
+            PdfVar av = h->ctx->resolve(*action);
+            const PdfDict *ad = varAsDict(av);
+            const std::string *stype = ad ? dpeng::dictNameText(ad, "S") : nullptr;
+            const PdfVar *dv = ad ? dpeng::dictGet(ad, "D") : nullptr;
+            if (stype && (*stype == "GoTo" || *stype == "GoToR") && dv)
+                destVal = h->ctx->resolve(*dv);
+        }
+    }
+    // 名称型目标：目录 /Dests 字典（PDF-1.1 风格）或 /Names 下的名称树
+    if (const dpeng::ByteStr *name = varAsStr(destVal))
+        destVal = h->ctx->namedDestination(name->bytes);
+    else if (auto name = dpeng::varAsName(destVal))
+        destVal = h->ctx->namedDestination(name->text);
+    // 名称树里有的目标值是字典，真正的目标数组在它的 /D（或 /Dest）里
+    if (const PdfDict *wrapped = varAsDict(destVal)) {
+        const PdfVar *inner = dpeng::dictGet(wrapped, "D");
+        if (!inner)
+            inner = dpeng::dictGet(wrapped, "Dest");
+        if (inner && (varAsArray(*inner) || varAsRef(*inner)))
+            destVal = h->ctx->resolve(*inner);
+    }
+    return destVal;
+}
+
+// 深度优先收集书签（对齐旧实现顺序：先子、再本层、后同级）
+// 书签标题：换行换成空格（排成多行的目录标题里带着它，直接显示在侧栏里会断行，
+// 直接去掉又会把前后两个词粘在一起），再去掉首尾空白
+QString bookmarkTitle(const QString &raw)
+{
+    QString out;
+    out.reserve(raw.size());
+    bool atBreak = false;
+    for (QChar c : raw) {
+        if (c == '\r' || c == '\n') {
+            atBreak = true; // 连续的 CR LF 算一个换行
+            continue;
+        }
+        if (atBreak && c != ' ')
+            out += ' ';
+        atBreak = false;
+        out += c;
+    }
+    return out.trimmed();
+}
+
+void collectBookmarks(DPdfDocHandler *h, const PdfDict *item, qreal xRes, qreal yRes,
+                      DPdfDoc::Outline &out)
+{
+    DPdfDoc::Section section;
+    section.nIndex = -1;
+    section.title = bookmarkTitle(dictText(h, item, "Title"));
+
+    PdfVar dest = bookmarkDest(h, item);
+    if (const PdfArray *arr = varAsArray(dest)) {
+        if (!arr->items.empty()) {
+            int page = h->ctx->indexOfPage(arr->items[0]);
+            if (page >= 0)
+                section.nIndex = page;
+            const std::string *fit = nullptr;
+            if (arr->items.size() >= 2) {
+                if (auto n = varAsName(arr->items[1]))
+                    fit = &n->text;
+            }
+            double x = 0, y = 0;
+            if (fit && *fit == "XYZ" && arr->items.size() >= 4) {
+                // 缺失坐标按 0 输出（对齐旧实现的既定行为）
+                x = varNumber(arr->items[2], 0);
+                y = varNumber(arr->items[3], 0);
+            }
+            section.offsetPointF = QPointF(x * xRes / 72.0, y * yRes / 72.0);
+        }
+    }
+
+    const PdfVar *first = dpeng::dictGet(item, "First");
+    if (first) {
+        PdfVar childVar = h->ctx->resolve(*first);
+        if (const PdfDict *child = varAsDict(childVar))
+            collectBookmarks(h, child, xRes, yRes, section.children);
+    }
+    out.push_back(section);
+
+    const PdfVar *next = dpeng::dictGet(item, "Next");
+    if (next) {
+        PdfVar sibVar = h->ctx->resolve(*next);
+        if (const PdfDict *sib = varAsDict(sibVar))
+            collectBookmarks(h, sib, xRes, yRes, out);
+    }
+}
+
+QString toRoman(int value, bool upper)
+{
+    if (value <= 0)
+        return QString::number(value);
+    static const struct { int v; const char *s; } table[] = {
+        {1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"}, {100, "c"}, {90, "xc"},
+        {50, "l"}, {40, "xl"}, {10, "x"}, {9, "ix"}, {5, "v"}, {4, "iv"}, {1, "i"}};
+    QString out;
+    for (auto &e : table) {
+        while (value >= e.v) {
+            out += QLatin1String(e.s);
+            value -= e.v;
+        }
+    }
+    return upper ? out.toUpper() : out;
+}
+
+QString toLetters(int value, bool upper)
+{
+    if (value <= 0)
+        return QString::number(value);
+    QString out;
+    while (value > 0) {
+        int rem = (value - 1) % 26;
+        out.prepend(QChar(upper ? 'A' + rem : 'a' + rem));
+        value = (value - 1) / 26;
+    }
+    return out;
+}
+
+// 收集页码标签数字树（/Nums 叶节点、/Kids 子树）里的全部区段：起始页 → 标签字典
+void collectLabelNodes(DPdfDocHandler *h, const PdfVar &nodeVar,
+                       std::vector<std::pair<int, const PdfDict *>> &out, int depth)
+{
+    if (depth > 64)
+        return;
+    PdfVar node = h->ctx->resolve(nodeVar);
+    const PdfDict *d = varAsDict(node);
+    if (!d)
+        return;
+    if (const PdfVar *nums = dpeng::dictGet(d, "Nums")) {
+        PdfVar nv = h->ctx->resolve(*nums);
+        if (const PdfArray *arr = varAsArray(nv)) {
+            for (size_t i = 0; i + 1 < arr->items.size(); i += 2) {
+                const int64_t k = dpeng::varInteger(arr->items[i], -1);
+                PdfVar lv = h->ctx->resolve(arr->items[i + 1]);
+                const PdfDict *ld = varAsDict(lv);
+                if (k >= 0 && k <= INT32_MAX && ld)
+                    out.emplace_back(static_cast<int>(k), ld);
+            }
+        }
+    }
+    if (const PdfVar *kids = dpeng::dictGet(d, "Kids")) {
+        PdfVar kv = h->ctx->resolve(*kids);
+        if (const PdfArray *arr = varAsArray(kv)) {
+            for (const PdfVar &kid : arr->items)
+                collectLabelNodes(h, kid, out, depth + 1);
+        }
+    }
+}
+
+} // namespace
+
+QString pdfStringToText(const std::string &bytes)
+{
+    return decodePdfString(bytes, true);
+}
+
+class DPdfDocPrivate : public DPdfDocHandler
+{
+public:
+    ~DPdfDocPrivate() override
+    {
+        DPdfMutexLocker locker("DPdfDocPrivate::~DPdfDocPrivate()");
+        qDeleteAll(m_pages);
+        delete ctx;
+        ctx = nullptr;
+    }
+
+    DPdfDoc::Status status = DPdfDoc::NOT_LOADED;
     QVector<DPdfPage *> m_pages;
-    QString m_filePath;        // Original file path
-    QString m_tempFilePath;    // Temporary file path
-    bool m_isRemoteFile;          // Whether it is a Remote file
-    int m_pageCount = 0;
-    DPdfDoc::Status m_status;
 };
 
-DPdfDocPrivate::DPdfDocPrivate()
+DPdfDoc::DPdfDoc(QString filename, QString password) : d_ptr(new DPdfDocPrivate())
 {
-    m_docHandler = nullptr;
-    m_pageCount = 0;
-    m_status = DPdfDoc::NOT_LOADED;
-    m_isRemoteFile = false;
-}
+    DPdfMutexLocker locker("DPdfDoc::DPdfDoc " + filename);
 
-DPdfDocPrivate::~DPdfDocPrivate()
-{
-    DPdfMutexLocker locker("DPdfDocPrivate::~DPdfDocPrivate()");
-    // qDebug() << "Cleaning up DPdfDocPrivate resources";
-
-    qDeleteAll(m_pages);
-
-    if (nullptr != m_docHandler) {
-        // qDebug() << "Closing PDF document handler";
-        FPDF_CloseDocument(reinterpret_cast<FPDF_DOCUMENT>(m_docHandler));
+    d_ptr->path = filename;
+    OpenStatus st = OpenStatus::Ok;
+    std::string note;
+    d_ptr->ctx = dpeng::DocumentCtx::loadFile(filename.toStdString(), password.toStdString(), st, &note)
+                     .release();
+    if (!d_ptr->ctx) {
+        d_ptr->status = mapStatus(st);
+        qCDebug(dpfLog) << "DPdfDoc open failed:" << note.c_str() << "status:" << d_ptr->status;
+    } else {
+        d_ptr->status = SUCCESS;
     }
-    
-    if (!m_tempFilePath.isEmpty() && QFile::exists(m_tempFilePath)) {
-        QFile::remove(m_tempFilePath);
-        // qDebug() << "Temporary file deleted:" << m_tempFilePath;
-    }
-}
-
-DPdfDoc::Status DPdfDocPrivate::loadFile(const QString &filePath, const QString &password)
-{
-    qDebug() << "Loading PDF file:" << filePath;
-    m_filePath = filePath;
-    m_tempFilePath.clear();
-    m_isRemoteFile = false;
-    m_pages.clear();    
-
-    if (!QFile::exists(m_filePath)) {
-        qWarning() << "File not found:" << m_filePath;
-        m_status = DPdfDoc::FILE_NOT_FOUND_ERROR;
-        return m_status;
-    }
-
-    // Check if it is a Remote file
-    m_isRemoteFile = isRemoteFile(m_filePath);
-    
-    // Determine the file path to load
-    QString fileToLoad = m_filePath;
-    
-    if (m_isRemoteFile) {
-        qDebug() << "Detected Remote file, creating local copy:" << m_filePath;
-        
-        // Create a remote file cache directory in the application cache directory
-        QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/remote_cache";
-        QDir cacheDirObj(cacheDir);
-        if (!cacheDirObj.exists()) {
-            cacheDirObj.mkpath(".");
-            qDebug() << "Created remote cache directory:" << cacheDir;
-        }
-
-        // Create a temporary file name using the original file name and a unique ID
-        QFileInfo fileInfo(m_filePath);
-        QString uniqueId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        m_tempFilePath = QString("%1/%2.%3").arg(cacheDir, fileInfo.completeBaseName(), uniqueId);
-
-        // If the original file has a suffix, keep the original suffix
-        if (!fileInfo.suffix().isEmpty()) {
-            m_tempFilePath += "." + fileInfo.suffix();
-        }
-        
-        // Copy the remote file to the local temporary file
-        if (!QFile::copy(m_filePath, m_tempFilePath)) {
-            qWarning() << "Failed to create local copy of Remote file:" << m_filePath;
-            m_status = DPdfDoc::FILE_ERROR;
-            return m_status;
-        }
-        
-        qDebug() << "Local temporary file created:" << m_tempFilePath;
-        fileToLoad = m_tempFilePath;
-    }
-
-    DPdfMutexLocker locker("DPdfDocPrivate::loadFile");
-
-    qDebug() << "deepin-pdfium正在加载PDF文档... 文档名称:" << fileToLoad;
-    void *ptr = FPDF_LoadDocument(fileToLoad.toUtf8().constData(),
-                                 password.toUtf8().constData());
-
-    m_docHandler = static_cast<DPdfDocHandler *>(ptr);
-
-    m_status = m_docHandler ? DPdfDoc::SUCCESS : parseError(static_cast<int>(FPDF_GetLastError()));
-    qDebug() << "文档（" << filePath << "）文档加载状态: " << m_status;
-
-    if (m_docHandler) {
-        m_pageCount = FPDF_GetPageCount(reinterpret_cast<FPDF_DOCUMENT>(m_docHandler));
-        qDebug() << "Document loaded successfully with" << m_pageCount << "pages";
-        m_pages.fill(nullptr, m_pageCount);
-    }
-
-    return m_status;
-}
-
-
-DPdfDoc::DPdfDoc(QString filename, QString password)
-    : d_ptr(new DPdfDocPrivate())
-{
-    d_func()->loadFile(filename, password);
 }
 
 DPdfDoc::~DPdfDoc()
 {
-
 }
 
 bool DPdfDoc::isValid() const
 {
-    bool valid = d_func()->m_docHandler != nullptr;
-    qDebug() << "Checking document validity:" << valid;
-    return valid;
+    return d_ptr->status == SUCCESS;
 }
 
 bool DPdfDoc::isEncrypted() const
 {
-    if (!isValid()) {
-        qDebug() << "Document is not valid, cannot check encryption";
-        return false;
-    }
-
-    DPdfMutexLocker locker("DPdfDoc::isEncrypted()");
-    bool encrypted = FPDF_GetDocPermissions(reinterpret_cast<FPDF_DOCUMENT>(d_func()->m_docHandler)) != 0xFFFFFFFF;
-    qDebug() << "Document encryption status:" << encrypted;
-    return encrypted;
-}
-
-DPdfDoc::Status DPdfDoc::tryLoadFile(const QString &filename, const QString &password)
-{
-    qDebug() << "Attempting to load file:" << filename;
-    Status status = NOT_LOADED;
-    if (!QFile::exists(filename)) {
-        qWarning() << "File not found:" << filename;
-        status = FILE_NOT_FOUND_ERROR;
-        return status;
-    }
-
-    DPdfMutexLocker locker("DPdfDoc::tryLoadFile");
-
-    void *ptr = FPDF_LoadDocument(filename.toUtf8().constData(),
-                                  password.toUtf8().constData());
-
-    DPdfDocHandler *docHandler = static_cast<DPdfDocHandler *>(ptr);
-    status = docHandler ? SUCCESS : parseError(static_cast<int>(FPDF_GetLastError()));
-    qDebug() << "File load attempt status:" << status;
-
-    if (docHandler) {
-        qDebug() << "Closing test document handler";
-        FPDF_CloseDocument(reinterpret_cast<FPDF_DOCUMENT>(docHandler));
-    }
-
-    return status;
-}
-
-bool DPdfDoc::isLinearized(const QString &fileName)
-{
-    qDebug() << "Checking if file is linearized:" << fileName;
-    QFile file(fileName);
-    if (!file.open(QFile::ReadOnly)) {
-        qInfo() << "file open failed when isLinearized" << fileName;
-    }
-    QByteArray content = file.readAll();
-    int len = content.length();
-    const char *pBuf = content.data();
-
-    PDFIumLoader m_PDFIumLoader;
-    m_PDFIumLoader.m_pBuf = pBuf;//pdf content
-    m_PDFIumLoader.m_Len = size_t(len);//content len
-
-    FPDF_FILEACCESS m_fileAccess;
-    memset(&m_fileAccess, '\0', sizeof(m_fileAccess));
-    m_fileAccess.m_FileLen = static_cast<unsigned long>(len);
-    m_fileAccess.m_GetBlock = GetBlock;
-    m_fileAccess.m_Param = &m_PDFIumLoader;
-
-    FX_FILEAVAIL m_fileAvail;
-    memset(&m_fileAvail, '\0', sizeof(m_fileAvail));
-    m_fileAvail.version = 1;
-    m_fileAvail.IsDataAvail = IsDataAvail;
-
-    FPDF_AVAIL m_PdfAvail;
-    m_PdfAvail = FPDFAvail_Create(&m_fileAvail, &m_fileAccess);
-
-    bool linearized = FPDFAvail_IsLinearized(m_PdfAvail) > 0;
-    qDebug() << "File linearization status:" << linearized;
-    return linearized;
-}
-
-static QFile saveWriter;
-
-int writeFile(struct FPDF_FILEWRITE_* pThis, const void *pData, unsigned long size)
-{
-    Q_UNUSED(pThis)
-    return 0 != saveWriter.write(static_cast<char *>(const_cast<void *>(pData)), static_cast<qint64>(size));
-}
-
-bool DPdfDoc::saveRemoteFile()
-{
-    qDebug() << "Saving remote file:" << d_func()->m_filePath;
-    return saveAs(d_func()->m_filePath);
-}
-
-bool DPdfDoc::saveLocalFile()
-{
-    qDebug() << "Saving local file:" << d_func()->m_filePath;
-    FPDF_FILEWRITE write;
-
-    write.WriteBlock = writeFile;
-
-    QTemporaryDir tempDir;
-
-    QString tempFilePath = tempDir.path() + "/" + QUuid::createUuid().toString();
-    
-    saveWriter.setFileName(tempFilePath);
-    qDebug() << "Using temporary file for save:" << tempFilePath;
-
-    if (!saveWriter.open(QIODevice::WriteOnly)) {
-        qWarning() << "Failed to open temporary file for writing";
-        return false;
-    }
-    
-    DPdfMutexLocker locker("DPdfDoc::save");
-    bool result = FPDF_SaveAsCopy(reinterpret_cast<FPDF_DOCUMENT>(d_func()->m_docHandler), &write, FPDF_NO_INCREMENTAL);
-    locker.unlock();
-    
-    saveWriter.close();
-    
-    QFile tempFile(tempFilePath);
-    if (!tempFile.open(QIODevice::ReadOnly)) {
-        qWarning() << "Failed to open temporary file for reading";
-        return false;
-    }
-    
-    QByteArray array = tempFile.readAll();
-
-    tempFile.close();
-    
-    QFile file(d_func()->m_filePath);
-    
-    file.remove();          //不remove会出现第二次导出丢失数据问题 (保存动作完成之后，如果当前文档是当初打开那个，下一次导出会出错)
-    
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        qWarning() << "Failed to open target file for writing";
-        return false;
-    }
-    
-    if (array.size() != file.write(array)) {
-        qWarning() << "Failed to write all data to target file";
-        result = false;
-    }
-    
-    file.flush();//函数将用户缓存中的内容写入内核缓冲区
-    fsync(file.handle());//将内核缓冲写入文件(磁盘)
-    file.close();
-    
-    qDebug() << "Local file save completed with status:" << result;
-    return result;
-}
-
-bool DPdfDoc::save()
-{
-    qDebug() << "Saving document, isRemoteFile:" << d_func()->m_isRemoteFile;
-    if (d_func()->m_isRemoteFile) {
-        return saveRemoteFile();
-    } else {
-        return saveLocalFile();
-    }
-}
-
-bool DPdfDoc::saveAs(const QString &filePath)
-{
-    qDebug() << "Saving document as:" << filePath;
-    FPDF_FILEWRITE write;
-
-    write.WriteBlock = writeFile;
-
-    saveWriter.setFileName(filePath);
-
-    if (!saveWriter.open(QIODevice::ReadWrite)) {
-        qWarning() << "Failed to open file for saving:" << filePath;
-        return false;
-    }
-
-    DPdfMutexLocker locker("DPdfDoc::saveAs");
-    bool result = FPDF_SaveAsCopy(reinterpret_cast<FPDF_DOCUMENT>(d_func()->m_docHandler), &write, FPDF_NO_INCREMENTAL);
-    locker.unlock();
-
-    saveWriter.close();
-    qDebug() << "Save as completed with status:" << result;
-    return result;
+    // 带加密字典且口令已校验通过的文档才算；口令不对的文档 status 不是 SUCCESS
+    return d_ptr->status == SUCCESS && d_ptr->ctx->encrypted();
 }
 
 QString DPdfDoc::filePath() const
 {
-    return d_func()->m_filePath;
+    return d_ptr->path;
 }
 
 int DPdfDoc::pageCount() const
 {
-    return d_func()->m_pageCount;
+    if (!isValid())
+        return 0;
+    DPdfMutexLocker locker("DPdfDoc::pageCount");
+    return d_ptr->ctx->pageCount();
 }
 
 DPdfDoc::Status DPdfDoc::status() const
 {
-    return d_func()->m_status;
+    return d_ptr->status;
 }
 
 DPdfPage *DPdfDoc::page(int i, qreal xRes, qreal yRes)
 {
-    qDebug() << "Getting page" << i << "with resolution" << xRes << "x" << yRes;
-    if (i < 0 || i >= d_func()->m_pageCount) {
-        qWarning() << "Invalid page index:" << i;
+    if (!isValid() || i < 0 || i >= pageCount())
         return nullptr;
-    }
 
-    if (!d_func()->m_pages[i]) {
-        qDebug() << "Creating new page object for index:" << i;
-        d_func()->m_pages[i] = new DPdfPage(d_func()->m_docHandler, i, xRes, yRes);
-    }
+    DPdfMutexLocker locker("DPdfDoc::page index = " + QString::number(i));
+    if (i < d_ptr->m_pages.size() && d_ptr->m_pages.at(i))
+        return d_ptr->m_pages.at(i);
 
-    return d_func()->m_pages[i];
-}
+    while (d_ptr->m_pages.size() <= i)
+        d_ptr->m_pages.append(nullptr);
 
-void collectBookmarks(DPdfDoc::Outline &outline, const CPDF_BookmarkTree &tree, CPDF_Bookmark This, qreal xRes, qreal yRes)
-{
-    DPdfDoc::Section section;
-
-    const WideString &title = This.GetTitle();
-
-    section.title = QString::fromWCharArray(title.c_str(), static_cast<int>(title.GetLength()));
-
-    bool hasx = false, hasy = false, haszoom = false;
-    float x = 0.0, y = 0.0, z = 0.0;
-
-    const CPDF_Dest &dest = This.GetDest(tree.GetDocument()).GetArray() ? This.GetDest(tree.GetDocument()) : This.GetAction().GetDest(tree.GetDocument());
-    section.nIndex = dest.GetDestPageIndex(tree.GetDocument());
-    dest.GetXYZ(&hasx, &hasy, &haszoom, &x, &y, &z);
-    section.offsetPointF = QPointF(static_cast<qreal>(x) * xRes / 72, static_cast<qreal>(y) * yRes / 72);
-
-    const CPDF_Bookmark &Child = tree.GetFirstChild(&This);
-    if (Child.GetDict() != nullptr) {
-        collectBookmarks(section.children, tree, Child, xRes, yRes);
-    }
-    outline << section;
-
-    const CPDF_Bookmark &SibChild = tree.GetNextSibling(&This);
-    if (SibChild.GetDict() != nullptr) {
-        collectBookmarks(outline, tree, SibChild, xRes, yRes);
-    }
+    DPdfPage *page = new DPdfPage(d_ptr.data(), i, xRes, yRes);
+    d_ptr->m_pages[i] = page;
+    return page;
 }
 
 DPdfDoc::Outline DPdfDoc::outline(qreal xRes, qreal yRes)
 {
-    qDebug() << "Getting document outline with resolution" << xRes << "x" << yRes;
-    DPdfMutexLocker locker("DPdfDoc::outline");
-
     Outline outline;
-    CPDF_BookmarkTree tree(reinterpret_cast<CPDF_Document *>(d_func()->m_docHandler));
-    CPDF_Bookmark cBookmark;
-    const CPDF_Bookmark &firstRootChild = tree.GetFirstChild(&cBookmark);
-    if (firstRootChild.GetDict() != nullptr) {
-        qDebug() << "Collecting bookmarks from document";
-        collectBookmarks(outline, tree, firstRootChild, xRes, yRes);
-    }
+    if (!isValid())
+        return outline;
 
+    DPdfMutexLocker locker("DPdfDoc::outline");
+    const PdfDict *cat = d_ptr->ctx->catalog();
+    const PdfVar *outlines = cat ? dpeng::dictGet(cat, "Outlines") : nullptr;
+    if (!outlines)
+        return outline;
+
+    PdfVar rootVar = d_ptr->ctx->resolve(*outlines);
+    const PdfDict *root = varAsDict(rootVar);
+    const PdfVar *first = root ? dpeng::dictGet(root, "First") : nullptr;
+    if (!first)
+        return outline;
+
+    PdfVar firstVar = d_ptr->ctx->resolve(*first);
+    if (const PdfDict *item = varAsDict(firstVar))
+        collectBookmarks(d_ptr.data(), item, xRes, yRes, outline);
     return outline;
 }
 
 DPdfDoc::Properies DPdfDoc::proeries()
 {
-    qDebug() << "Getting document properties";
+    Properies p;
+    if (!isValid())
+        return p;
+
     DPdfMutexLocker locker("DPdfDoc::proeries");
 
-    Properies properies;
-    int fileversion = 1;
-    properies.insert("Version", "1");
-    if (FPDF_GetFileVersion(reinterpret_cast<FPDF_DOCUMENT>(d_func()->m_docHandler), &fileversion)) {
-        properies.insert("Version", QString("%1.%2").arg(fileversion / 10).arg(fileversion % 10));
+    // 键集固定（与旧实现一致）：文档没有 /Info 或缺某一项时给空值
+    const dpeng::DocumentCtx::Metrics &mx = d_ptr->ctx->metrics();
+    if (mx.majorVer > 0)
+        p.insert("Version", QString("%1.%2").arg(mx.majorVer).arg(mx.minorVer));
+    else
+        p.insert("Version", QString("1"));
+    p.insert("Encrypted", isEncrypted());
+    p.insert("Linearized", mx.linearized ? 1 : 0);
+    p.insert("KeyWords", QString());
+    p.insert("Title", QString());
+    p.insert("Creator", QString());
+    p.insert("Producer", QString());
+
+    // /Info 的各成员可以是间接引用；Title 另做一次 UTF-8 嗅探（见 decodePdfString）
+    if (const PdfDict *info = d_ptr->ctx->infoDict()) {
+        p.insert("KeyWords", dictText(d_ptr.data(), info, "KeyWords"));
+        p.insert("Title", dictText(d_ptr.data(), info, "Title", true));
+        p.insert("Creator", dictText(d_ptr.data(), info, "Creator"));
+        p.insert("Producer", dictText(d_ptr.data(), info, "Producer"));
     }
-    properies.insert("Encrypted", isEncrypted());
-    properies.insert("Linearized", FPDF_GetFileLinearized(reinterpret_cast<FPDF_DOCUMENT>(d_func()->m_docHandler)));
-    properies.insert("KeyWords", QString());
-    properies.insert("Title", QString());
-    properies.insert("Creator", QString());
-    properies.insert("Producer", QString());
-    CPDF_Document *pDoc = reinterpret_cast<CPDF_Document *>(d_func()->m_docHandler);
-
-    const CPDF_Dictionary *pInfo = pDoc->GetInfo();
-    if (pInfo) {
-        qDebug() << "Reading document metadata from info dictionary";
-        const WideString &KeyWords = pInfo->GetUnicodeTextFor("KeyWords");
-        properies.insert("KeyWords", QString::fromWCharArray(KeyWords.c_str()));
-
-        //windows和mac上生成的pdf此处编码格式不同,需要嗅探查找
-        const ByteString &Title = pInfo->GetStringFor("Title");
-        if ("utf-8" == DPdfGlobal::textCodeType(Title.c_str())) {
-            properies.insert("Title", QString::fromUtf8(Title.c_str()));
-        } else {
-            const WideString &WTitle = pInfo->GetUnicodeTextFor("Title");
-            properies.insert("Title", QString::fromWCharArray(WTitle.c_str()));
-        }
-
-        const WideString &Creator = pInfo->GetUnicodeTextFor("Creator");
-        properies.insert("Creator", QString::fromWCharArray(Creator.c_str()));
-
-        const WideString &Producer = pInfo->GetUnicodeTextFor("Producer");
-        properies.insert("Producer", QString::fromWCharArray(Producer.c_str()));
-    }
-
-    return properies;
+    return p;
 }
 
 QString DPdfDoc::label(int index) const
 {
-    qDebug() << "Getting page label for index:" << index;
-    DPdfMutexLocker locker("DPdfDoc::label index = " + QString::number(index));
+    if (!isValid() || index < 0)
+        return QString();
 
-    CPDF_PageLabel label(reinterpret_cast<CPDF_Document *>(d_func()->m_docHandler));
-    const Optional<WideString> &str = label.GetLabel(index);
-    if (str.has_value()) {
-        QString result = QString::fromWCharArray(str.value().c_str(), static_cast<int>(str.value().GetLength()));
-        qDebug() << "Found page label:" << result;
-        return result;
+    DPdfMutexLocker locker("DPdfDoc::label index = " + QString::number(index));
+    // 页号超出范围不给标签（与旧实现一致）
+    if (index >= d_ptr->ctx->pageCount())
+        return QString();
+    const PdfDict *cat = d_ptr->ctx->catalog();
+    const PdfVar *plv = cat ? dpeng::dictGet(cat, "PageLabels") : nullptr;
+    // 没有页码标签树、或该页不在任何标签区段内时不给标签（与旧实现一致；阅读器对空标签按页号显示）
+    if (!plv)
+        return QString();
+
+    std::vector<std::pair<int, const PdfDict *>> nodes;
+    collectLabelNodes(d_ptr.data(), *plv, nodes, 0);
+
+    // 取起始页 ≤ index 的那个区段
+    int bestKey = -1;
+    const PdfDict *bestNode = nullptr;
+    for (const auto &n : nodes) {
+        if (n.first <= index && n.first >= bestKey) {
+            bestKey = n.first;
+            bestNode = n.second;
+        }
     }
-    qDebug() << "No page label found for index:" << index;
-    return QString();
+    if (!bestNode)
+        return QString();
+
+    QString prefix = dictText(d_ptr.data(), bestNode, "P");
+
+    std::string style;
+    if (const PdfVar *sv = dpeng::dictGet(bestNode, "S")) {
+        PdfVar r = d_ptr->ctx->resolve(*sv);
+        if (auto n = dpeng::varAsName(r))
+            style = n->text;
+    }
+    if (style.empty())
+        return prefix; // 无编号样式：仅前缀
+
+    PdfVar stVar = dpeng::dictGet(bestNode, "St") ? d_ptr->ctx->resolve(*dpeng::dictGet(bestNode, "St")) : makeNull();
+    int number = index - bestKey + static_cast<int>(dpeng::varInteger(stVar, 1));
+    if (number < 1)
+        return prefix;
+
+    QString digits;
+    if (style == "D" || style == "d")
+        digits = QString::number(number);
+    else if (style == "R")
+        digits = toRoman(number, true);
+    else if (style == "r")
+        digits = toRoman(number, false);
+    else if (style == "A")
+        digits = toLetters(number, true);
+    else if (style == "a")
+        digits = toLetters(number, false);
+    else
+        digits = QString::number(number);
+    return prefix + digits;
+}
+
+QString DPdfDoc::fileIdentifier() const
+{
+    if (!isValid())
+        return QString();
+    DPdfMutexLocker locker("DPdfDoc::fileIdentifier");
+    return QString::fromStdString(d_ptr->ctx->permanentFileId());
+}
+
+bool DPdfDoc::save()
+{
+    if (!isValid())
+        return false;
+    DPdfMutexLocker locker("DPdfDoc::save");
+
+    // 临时目录写新文件 → 目标原子替换（保留旧实现备份/回滚语义）
+    QTemporaryDir tmp;
+    if (!tmp.isValid())
+        return false;
+    QString tmpPath = tmp.filePath(QUuid::createUuid().toString(QUuid::Id128) + ".pdf");
+    {
+        DPdfMutexLocker unlockGuard("DPdfDoc::save-writer");
+        if (!dpeng::saveDocument(d_ptr->ctx, tmpPath.toStdString())) {
+            qCWarning(dpfLog) << "DPdfDoc::save: writer failed";
+            return false;
+        }
+    }
+
+    QString target = d_ptr->path;
+    QString backup = target + "." + QUuid::createUuid().toString(QUuid::Id128);
+    if (QFile::exists(target)) {
+        if (!QFile::rename(target, backup)) {
+            qCWarning(dpfLog) << "DPdfDoc::save: backup rename failed";
+            return false;
+        }
+    }
+    if (!QFile::rename(tmpPath, target)) {
+        if (!backup.isEmpty() && !QFile::rename(backup, target))
+            qCCritical(dpfLog) << "DPdfDoc::save: rollback failed";
+        return false;
+    }
+    QFile::remove(backup);
+    return true;
+}
+
+bool DPdfDoc::saveAs(const QString &filePath)
+{
+    if (!isValid() || filePath.isEmpty())
+        return false;
+    DPdfMutexLocker locker("DPdfDoc::saveAs " + filePath);
+    if (!dpeng::saveDocument(d_ptr->ctx, filePath.toStdString())) {
+        qCWarning(dpfLog) << "DPdfDoc::saveAs: writer failed";
+        return false;
+    }
+    d_ptr->path = filePath;
+    return true;
+}
+
+DPdfDoc::Status DPdfDoc::tryLoadFile(const QString &filename, const QString &password)
+{
+    if (!QFile::exists(filename))
+        return FILE_NOT_FOUND_ERROR;
+
+    DPdfMutexLocker locker("DPdfDoc::tryLoadFile " + filename);
+    OpenStatus st = OpenStatus::Ok;
+    std::string note;
+    auto ctx = dpeng::DocumentCtx::loadFile(filename.toStdString(), password.toStdString(), st, &note);
+    Q_UNUSED(ctx)
+    return mapStatus(st);
+}
+
+bool DPdfDoc::isLinearized(const QString &fileName)
+{
+    Q_UNUSED(fileName)
+    if (!isValid())
+        return false;
+    return d_ptr->ctx->metrics().linearized;
 }

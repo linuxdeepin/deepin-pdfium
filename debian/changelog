@@ -1,3 +1,12 @@
+deepin-pdfium (1.5.9) unstable; urgency=medium
+
+  * feat: rewrite PDF engine with self-developed C++17 code
+  * chore(CI): add debian check workflow
+  * build(cmake): refactor Qt version compatibility
+  * chore: Update version to 1.5.8 (#23)
+
+ -- pengfeixx <63588879+pengfeixx@users.noreply.github.com>  Tue, 15 Dec 2026 21:14:28 +0800
+
 deepin-pdfium (1.5.8) unstable; urgency=medium
 
   * chore: Adjusted build and packaging strategy

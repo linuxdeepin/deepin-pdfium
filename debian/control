@@ -8,12 +8,13 @@ Build-Depends: debhelper (>= 11),
  qt6-tools-dev-tools,
  pkg-config,
  libjpeg-dev,
- libicu-dev,
  libpng-dev,
  zlib1g-dev,
  liblcms2-dev,
  libopenjp2-7-dev,
  libfreetype6-dev,
+ libfontconfig-dev | libfontconfig1-dev,
+ libssl-dev,
  libgtest-dev,
  libchardet-dev
 Standards-Version: 4.3.0
@@ -21,11 +22,15 @@ Standards-Version: 4.3.0
 Package: libdeepin-pdfium
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Description: A libaray about PDF.
- A library for parsing and editing and displaying PDF.
+Description: Self-developed PDF engine library.
+ A fully self-developed PDF parsing, rendering, text and
+ annotation library. Codecs, fonts and color management are
+ provided by system libraries (zlib/freetype/openjpeg/libjpeg/
+ lcms2/openssl/chardet/fontconfig) — no third-party source
+ code is embedded.
 
 Package: libdeepin-pdfium-dev
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, libdeepin-pdfium
-Description: A libaray about PDF dev.
+Description: Development files for libdeepin-pdfium.
  A libaray that provides for parsing and editing and displaying PDF interface dev.
